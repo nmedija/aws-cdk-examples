@@ -9,7 +9,10 @@ from aws_cdk import (
     aws_apigateway as apigw_,
     aws_ec2 as ec2,
     aws_iam as iam,
+    aws_logs as logs,
+    aws_cloudwatch as cloudwatch,
     Duration,
+    RemovalPolicy,
 )
 from constructs import Construct
 
@@ -20,7 +23,14 @@ class ApigwHttpApiLambdaDynamodbPythonCdkStack(Stack):
     def __init__(self, scope: Construct, construct_id: str, **kwargs) -> None:
         super().__init__(scope, construct_id, **kwargs)
 
-        # VPC
+        # VPC with Flow Logs for SEC04-BP01 compliance
+        vpc_log_group = logs.LogGroup(
+            self,
+            "VpcFlowLogsGroup",
+            retention=logs.RetentionDays.ONE_YEAR,
+            removal_policy=RemovalPolicy.DESTROY,
+        )
+        
         vpc = ec2.Vpc(
             self,
             "Ingress",
@@ -31,6 +41,14 @@ class ApigwHttpApiLambdaDynamodbPythonCdkStack(Stack):
                     cidr_mask=24
                 )
             ],
+        )
+        
+        # Enable VPC Flow Logs for security monitoring
+        ec2.FlowLog(
+            self,
+            "VpcFlowLog",
+            resource_type=ec2.FlowLogResourceType.from_vpc(vpc),
+            destination=ec2.FlowLogDestination.to_cloud_watch_logs(vpc_log_group),
         )
         
         # Create VPC endpoint
@@ -67,7 +85,7 @@ class ApigwHttpApiLambdaDynamodbPythonCdkStack(Stack):
             ),
         )
 
-        # Create the Lambda function to receive the request
+        # Create the Lambda function with X-Ray tracing enabled (REL06-BP07)
         api_hanlder = lambda_.Function(
             self,
             "ApiHandler",
@@ -81,15 +99,59 @@ class ApigwHttpApiLambdaDynamodbPythonCdkStack(Stack):
             ),
             memory_size=1024,
             timeout=Duration.minutes(5),
+            tracing=lambda_.Tracing.ACTIVE,
+            log_retention=logs.RetentionDays.ONE_YEAR,
         )
 
         # grant permission to lambda to write to demo table
         demo_table.grant_write_data(api_hanlder)
         api_hanlder.add_environment("TABLE_NAME", demo_table.table_name)
 
-        # Create API Gateway
-        apigw_.LambdaRestApi(
+        # Create CloudWatch Log Group for API Gateway access logs (SEC04-BP01)
+        api_log_group = logs.LogGroup(
+            self,
+            "ApiGatewayAccessLogs",
+            retention=logs.RetentionDays.ONE_YEAR,
+            removal_policy=RemovalPolicy.DESTROY,
+        )
+
+        # Create API Gateway with X-Ray tracing and access logging enabled
+        api = apigw_.LambdaRestApi(
             self,
             "Endpoint",
             handler=api_hanlder,
+            deploy_options=apigw_.StageOptions(
+                tracing_enabled=True,
+                access_log_destination=apigw_.LogGroupLogDestination(api_log_group),
+                access_log_format=apigw_.AccessLogFormat.json_with_standard_fields(
+                    caller=True,
+                    http_method=True,
+                    ip=True,
+                    protocol=True,
+                    request_time=True,
+                    resource_path=True,
+                    response_length=True,
+                    status=True,
+                    user=True,
+                ),
+            ),
+        )
+
+        # Create CloudWatch Alarms for monitoring (REL06-BP07)
+        cloudwatch.Alarm(
+            self,
+            "LambdaErrorAlarm",
+            metric=api_hanlder.metric_errors(),
+            threshold=1,
+            evaluation_periods=1,
+            alarm_description="Alert when Lambda function errors occur",
+        )
+
+        cloudwatch.Alarm(
+            self,
+            "ApiGateway5xxAlarm",
+            metric=api.metric_server_error(),
+            threshold=1,
+            evaluation_periods=1,
+            alarm_description="Alert when API Gateway returns 5xx errors",
         )

@@ -6,6 +6,11 @@ import os
 import json
 import logging
 import uuid
+from aws_xray_sdk.core import xray_recorder
+from aws_xray_sdk.core import patch_all
+
+# Patch all supported libraries for X-Ray tracing (REL06-BP07)
+patch_all()
 
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
@@ -16,6 +21,15 @@ dynamodb_client = boto3.client("dynamodb")
 def handler(event, context):
     table = os.environ.get("TABLE_NAME")
     logging.info(f"## Loaded table name from environemt variable DDB_TABLE: {table}")
+    
+    # Log security event for audit (SEC04-BP01)
+    logging.info(json.dumps({
+        "event_type": "api_request",
+        "request_id": context.request_id,
+        "source_ip": event.get("requestContext", {}).get("identity", {}).get("sourceIp"),
+        "user_agent": event.get("requestContext", {}).get("identity", {}).get("userAgent"),
+    }))
+    
     if event["body"]:
         item = json.loads(event["body"])
         logging.info(f"## Received payload: {item}")
